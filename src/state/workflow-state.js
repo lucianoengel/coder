@@ -17,8 +17,29 @@ import {
 
 const WORKFLOW_STATE_SCHEMA_VERSION = 2;
 
-const _writeChains = new Map(); // Map<workspaceDir, Promise<void>>
-const _sqliteWriteChains = new Map(); // Map<sqlitePath, Promise<void>>
+/** @type {Map<string, Promise<void>>} */
+const _writeChains = new Map();
+/** @type {Map<string, Promise<void>>} */
+const _sqliteWriteChains = new Map();
+/** @type {null | ((filePath: string, data: unknown) => Promise<void> | void)} */
+let _beforeAtomicWriteJsonForTests = null;
+
+function getWriteChain(key) {
+  return _writeChains.get(key) || Promise.resolve();
+}
+
+function setWriteChain(key, promise) {
+  _writeChains.set(key, promise);
+  // Prune the entry once the chain settles to avoid unbounded Map growth
+  promise.then(
+    () => {
+      if (_writeChains.get(key) === promise) _writeChains.delete(key);
+    },
+    () => {
+      if (_writeChains.get(key) === promise) _writeChains.delete(key);
+    },
+  );
+}
 
 function nowIso() {
   return new Date().toISOString();
@@ -40,6 +61,15 @@ async function atomicWriteJson(filePath, data) {
       `Failed to write state ${filePath} [${op}]${code}: ${err.message}`,
     );
   }
+}
+
+async function writeJson(filePath, data) {
+  await _beforeAtomicWriteJsonForTests?.(filePath, data);
+  await atomicWriteJson(filePath, data);
+}
+
+export function __setBeforeAtomicWriteJsonForTests(fn) {
+  _beforeAtomicWriteJsonForTests = fn || null;
 }
 
 async function _persistSnapshotToSqliteInner(sqlitePath, payload) {
@@ -67,12 +97,16 @@ ON CONFLICT(run_id) DO UPDATE SET
 
 async function persistSnapshotToSqlite(sqlitePath, payload) {
   if (!sqlitePath || !sqliteAvailable()) return;
-  let currentChain = _sqliteWriteChains.get(sqlitePath) || Promise.resolve();
-  currentChain = currentChain
+  const chain = (_sqliteWriteChains.get(sqlitePath) || Promise.resolve())
     .then(() => _persistSnapshotToSqliteInner(sqlitePath, payload))
     .catch(() => {});
-  _sqliteWriteChains.set(sqlitePath, currentChain);
-  await currentChain;
+  _sqliteWriteChains.set(sqlitePath, chain);
+  // Prune the entry once the chain settles to avoid unbounded Map growth
+  chain.then(() => {
+    if (_sqliteWriteChains.get(sqlitePath) === chain)
+      _sqliteWriteChains.delete(sqlitePath);
+  });
+  await chain;
 }
 
 async function fileExists(p) {
@@ -104,7 +138,6 @@ export async function saveWorkflowSnapshot(
 ) {
   if (!runId || !snapshot) return null;
   const statePath = workflowStatePathFor(workspaceDir);
-  if (await readGuardRunId(statePath, guardRunId)) return null;
   const payload = {
     version: WORKFLOW_STATE_SCHEMA_VERSION,
     workflow,
@@ -114,14 +147,21 @@ export async function saveWorkflowSnapshot(
     updatedAt: nowIso(),
   };
   let writeErr;
-  let currentWriteChain = _writeChains.get(workspaceDir) || Promise.resolve();
-  currentWriteChain = currentWriteChain
-    .then(() => atomicWriteJson(statePath, payload))
+  let guarded = false;
+  const chain = getWriteChain(workspaceDir)
+    .then(async () => {
+      if (await readGuardRunId(statePath, guardRunId)) {
+        guarded = true;
+        return;
+      }
+      await writeJson(statePath, payload);
+    })
     .catch((e) => {
       writeErr = e;
     });
-  _writeChains.set(workspaceDir, currentWriteChain);
-  await currentWriteChain;
+  setWriteChain(workspaceDir, chain);
+  await chain;
+  if (guarded) return null;
   if (writeErr) throw writeErr;
   await persistSnapshotToSqlite(sqlitePath, payload);
   return payload;
@@ -140,7 +180,6 @@ export async function saveWorkflowTerminalState(
 ) {
   if (!runId || !state) return null;
   const statePath = workflowStatePathFor(workspaceDir);
-  if (await readGuardRunId(statePath, guardRunId)) return null;
   const payload = {
     version: WORKFLOW_STATE_SCHEMA_VERSION,
     workflow,
@@ -150,14 +189,21 @@ export async function saveWorkflowTerminalState(
     updatedAt: nowIso(),
   };
   let writeErr;
-  let currentWriteChain = _writeChains.get(workspaceDir) || Promise.resolve();
-  currentWriteChain = currentWriteChain
-    .then(() => atomicWriteJson(statePath, payload))
+  let guarded = false;
+  const chain = getWriteChain(workspaceDir)
+    .then(async () => {
+      if (await readGuardRunId(statePath, guardRunId)) {
+        guarded = true;
+        return;
+      }
+      await writeJson(statePath, payload);
+    })
     .catch((e) => {
       writeErr = e;
     });
-  _writeChains.set(workspaceDir, currentWriteChain);
-  await currentWriteChain;
+  setWriteChain(workspaceDir, chain);
+  await chain;
+  if (guarded) return null;
   if (writeErr) throw writeErr;
   await persistSnapshotToSqlite(sqlitePath, payload);
   return payload;
@@ -350,21 +396,27 @@ export async function saveLoopState(
   { guardRunId = "" } = {},
 ) {
   const p = loopStatePathFor(workspaceDir);
-  if (guardRunId) {
-    try {
-      const existing = JSON.parse(await readFile(p, "utf8"));
-      if (existing.runId && existing.runId !== guardRunId) return;
-    } catch {}
-  }
   let writeErr;
-  let currentWriteChain = _writeChains.get(workspaceDir) || Promise.resolve();
-  currentWriteChain = currentWriteChain
-    .then(() => atomicWriteJson(p, loopState))
+  let guarded = false;
+  const chain = getWriteChain(workspaceDir)
+    .then(async () => {
+      if (guardRunId) {
+        try {
+          const existing = JSON.parse(await readFile(p, "utf8"));
+          if (existing.runId && existing.runId !== guardRunId) {
+            guarded = true;
+            return;
+          }
+        } catch {}
+      }
+      await writeJson(p, loopState);
+    })
     .catch((e) => {
       writeErr = e;
     });
-  _writeChains.set(workspaceDir, currentWriteChain);
-  await currentWriteChain;
+  setWriteChain(workspaceDir, chain);
+  await chain;
+  if (guarded) return;
   if (writeErr) throw writeErr;
 }
 
@@ -516,9 +568,11 @@ export async function loadState(workspaceDir) {
 }
 
 /**
- * Load issue state from an arbitrary path. Returns null on parse/schema failure.
+ * Load issue state from an arbitrary file path (e.g. backup state.json).
+ * Returns null on parse/schema failure.
+ *
  * @param {string} filePath - Absolute path to state JSON file
- * @returns {Promise<import("zod").z.infer<typeof IssueStateSchema> | null>}
+ * @returns {Promise<z.infer<typeof IssueStateSchema> | null>}
  */
 export async function loadStateFromPath(filePath) {
   try {
@@ -532,13 +586,12 @@ export async function loadStateFromPath(filePath) {
 export async function saveState(workspaceDir, state) {
   const p = statePathFor(workspaceDir);
   let writeErr;
-  let currentWriteChain = _writeChains.get(workspaceDir) || Promise.resolve();
-  currentWriteChain = currentWriteChain
-    .then(() => atomicWriteJson(p, state))
+  const chain = getWriteChain(workspaceDir)
+    .then(() => writeJson(p, state))
     .catch((e) => {
       writeErr = e;
     });
-  _writeChains.set(workspaceDir, currentWriteChain);
-  await currentWriteChain;
+  setWriteChain(workspaceDir, chain);
+  await chain;
   if (writeErr) throw writeErr;
 }

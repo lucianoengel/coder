@@ -1085,11 +1085,15 @@ export async function runDevelopLoop(opts, ctx) {
     source: listResult.data.source || "remote",
   });
 
-  // Fresh-start semantics: only completed issues (with PRs) are preserved.
-  // Failed/skipped/deferred from prior runs are retried from scratch.
+  // Initialize loop state — merge terminal statuses from prior run.
+  // When destructiveReset is true, only preserve "completed" (don't re-process
+  // successes) but reset "failed"/"skipped" to "pending" so they are retried.
   const loopState = await loadLoopState(ctx.workspaceDir);
   const priorQueue = loopState.issueQueue || [];
   const priorById = new Map(priorQueue.map((q) => [q.id, q]));
+  const terminalStatuses = destructiveReset
+    ? ["completed"]
+    : ["completed", "failed", "skipped"];
 
   // Keep original state for cleanup-failure path so we don't persist overwritten
   // queue (which would erase branch metadata needed for WIP preservation).
@@ -1102,7 +1106,7 @@ export async function runDevelopLoop(opts, ctx) {
   const listSource = listResult.data.source || "remote";
   loopState.issueQueue = issues.map((iss) => {
     const prior = priorById.get(iss.id);
-    const isCompleted = prior && prior.status === "completed";
+    const isTerminal = prior && terminalStatuses.includes(prior.status);
     // Defensive fallback for source: local/forced list results set it per-issue;
     // remote agent returns per-issue source. Use listSource when missing.
     const source =
@@ -1116,13 +1120,13 @@ export async function runDevelopLoop(opts, ctx) {
       ...iss,
       source,
       dependsOn: iss.dependsOn || iss.depends_on || [],
-      status: isCompleted ? "completed" : "pending",
-      branch: isCompleted ? prior.branch : null,
-      prUrl: isCompleted ? prior.prUrl : null,
-      error: null,
-      baseBranch: isCompleted ? prior.baseBranch : null,
-      startedAt: isCompleted ? prior.startedAt : null,
-      completedAt: isCompleted ? prior.completedAt : null,
+      status: isTerminal ? prior.status : "pending",
+      branch: isTerminal ? prior.branch : null,
+      prUrl: isTerminal ? prior.prUrl : null,
+      error: isTerminal ? prior.error : null,
+      baseBranch: isTerminal ? prior.baseBranch : null,
+      startedAt: isTerminal ? prior.startedAt : null,
+      completedAt: isTerminal ? prior.completedAt : null,
     };
   });
   loopState.currentIndex = 0;
@@ -1188,29 +1192,35 @@ export async function runDevelopLoop(opts, ctx) {
   let failed = 0;
   let skipped = 0;
 
-  // Seed outcomeMap from completed issues in the prior run (includes
+  // Seed outcomeMap from terminal issues in the prior run (includes
   // issues no longer in the active list, e.g. closed/merged).
-  // Only completed issues are seeded — failed/skipped are retried fresh.
+  // Respects destructiveReset: failed/skipped are not seeded so their
+  // dependents don't inherit stale failure outcomes.
   // For completed branches, compute diffSummary so they can serve as
   // fallback conflict context when open-PR fetching is unavailable.
   for (const prior of priorQueue) {
-    if (prior.status !== "completed") continue;
-    const priorRepoPath = normalizeRepoPath(ctx.workspaceDir, prior.repo_path);
+    if (!terminalStatuses.includes(prior.status)) continue;
     const entry = {
-      status: "completed",
+      status: prior.status,
       branch: prior.branch || undefined,
-      repoPath: priorRepoPath,
     };
-    if (prior.branch) {
-      const priorRepoRoot = resolveRepoRoot(ctx.workspaceDir, priorRepoPath);
-      const priorDefault = detectDefaultBranch(priorRepoRoot);
-      const stat = spawnSync(
-        "git",
-        ["diff", "--stat", `${priorDefault}...${prior.branch}`],
-        { cwd: priorRepoRoot, encoding: "utf8", timeout: 5000 },
+    if (prior.status === "completed") {
+      const priorRepoPath = normalizeRepoPath(
+        ctx.workspaceDir,
+        prior.repo_path,
       );
-      if (stat.status === 0) {
-        entry.diffSummary = (stat.stdout || "").trim() || undefined;
+      entry.repoPath = priorRepoPath;
+      if (prior.branch) {
+        const priorRepoRoot = resolveRepoRoot(ctx.workspaceDir, priorRepoPath);
+        const priorDefault = detectDefaultBranch(priorRepoRoot);
+        const stat = spawnSync(
+          "git",
+          ["diff", "--stat", `${priorDefault}...${prior.branch}`],
+          { cwd: priorRepoRoot, encoding: "utf8", timeout: 5000 },
+        );
+        if (stat.status === 0) {
+          entry.diffSummary = (stat.stdout || "").trim() || undefined;
+        }
       }
     }
     outcomeMap.set(prior.id, entry);
@@ -1445,7 +1455,8 @@ export async function runDevelopLoop(opts, ctx) {
         loopState.issueQueue[i].status = "completed";
         loopState.issueQueue[i].branch = branch;
         loopState.issueQueue[i].prUrl = prResult?.data?.prUrl;
-
+        loopState.issueQueue[i].error = null;
+        loopState.issueQueue[i].completedAt = new Date().toISOString();
         // Record diff stats so subsequent issues can detect file overlap
         const diffStat = spawnSync(
           "git",
@@ -1662,7 +1673,8 @@ export async function runDevelopLoop(opts, ctx) {
       );
 
       results.push({
-        ...issues[j],
+        id: entry.id,
+        title: entry.title,
         status: "skipped",
         error: entry.error,
       });

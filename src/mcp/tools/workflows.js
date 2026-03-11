@@ -22,7 +22,6 @@ import { loadSteeringContext } from "../../steering.js";
 import { runDesignPipeline } from "../../workflows/design.workflow.js";
 import { runDevelopLoop } from "../../workflows/develop.workflow.js";
 import { runResearchPipeline } from "../../workflows/research.workflow.js";
-import { resolveWorkspaceForMcp } from "../workspace.js";
 
 const HEARTBEAT_STALE_MS = 900_000;
 
@@ -254,9 +253,12 @@ function readWorkflowEvents(
     "logs",
     `${workflowName}.jsonl`,
   );
-  if (!existsSync(logPath)) return { events: [], nextSeq: 0, totalLines: 0 };
-
-  const content = readFileSync(logPath, "utf8");
+  let content;
+  try {
+    content = readFileSync(logPath, "utf8");
+  } catch {
+    return { events: [], nextSeq: 0, totalLines: 0 };
+  }
   const allLines = content.split("\n").filter((l) => l.trim());
   const totalLines = allLines.length;
   const events = [];
@@ -341,7 +343,7 @@ async function readWorkflowMachineStatus(workspaceDir, runId, workflow) {
   };
 }
 
-export function registerWorkflowTools(server, defaultWorkspace) {
+export function registerWorkflowTools(server, resolveWorkspace) {
   server.registerTool(
     "coder_workflow",
     {
@@ -359,7 +361,9 @@ export function registerWorkflowTools(server, defaultWorkspace) {
         workspace: z
           .string()
           .optional()
-          .describe("Workspace directory (default: cwd)"),
+          .describe(
+            "Workspace directory — ALWAYS pass your project root path. Required in HTTP mode.",
+          ),
         runId: z
           .string()
           .optional()
@@ -463,12 +467,6 @@ export function registerWorkflowTools(server, defaultWorkspace) {
           .enum(["auto", "bug_repro", "poc"])
           .default("auto")
           .describe("Research start-only: preferred validation style"),
-        resumeFromRunId: z
-          .string()
-          .optional()
-          .describe(
-            "Start-only: resume a failed research/design pipeline from checkpoint (use runId from prior failed run)",
-          ),
         // Design-specific
         designIntent: z
           .string()
@@ -498,7 +496,16 @@ export function registerWorkflowTools(server, defaultWorkspace) {
     },
     async (params) => {
       try {
-        const ws = resolveWorkspaceForMcp(params.workspace, defaultWorkspace);
+        let resolvedWorkspace = params.workspace;
+        if (
+          !resolvedWorkspace &&
+          params.runId &&
+          ["cancel", "pause", "resume"].includes(params.action)
+        ) {
+          const run = activeRuns.get(params.runId);
+          if (run?.workspace) resolvedWorkspace = run.workspace;
+        }
+        const ws = resolveWorkspace(resolvedWorkspace);
         const { action, workflow } = params;
 
         if (action === "status") {
@@ -600,16 +607,10 @@ export function registerWorkflowTools(server, defaultWorkspace) {
                 }
               }
 
-              const nextRunId =
-                (workflow === "research" || workflow === "design") &&
-                params.resumeFromRunId
-                  ? params.resumeFromRunId
-                  : randomUUID().slice(0, 8);
+              const nextRunId = randomUUID().slice(0, 8);
               const initialAgent = params.agentRoles?.issueSelector || "gemini";
 
-              // Pass full prior queue to runDevelopLoop so it can:
-              // 1. Build knownBranches for WIP preservation (needs all branches)
-              // 2. Filter to only keep completed issues in the merge logic
+              // Preserve prior issueQueue so runDevelopLoop can merge terminal statuses
               const priorLoopState = await loadLoopState(ws);
 
               // Save initial loop state
@@ -688,6 +689,8 @@ export function registerWorkflowTools(server, defaultWorkspace) {
             runId: nextRunId,
           });
 
+          const runStartedAt = new Date().toISOString();
+
           const workflowCtx = {
             workspaceDir: ws,
             repoPath: params.repoPath || ".",
@@ -702,7 +705,7 @@ export function registerWorkflowTools(server, defaultWorkspace) {
           };
 
           // Fire and forget — run in background
-          const runPromise = (async () => {
+          const runPromise = Promise.resolve().then(async () => {
             try {
               let result;
               if (workflow === "develop") {
@@ -735,7 +738,6 @@ export function registerWorkflowTools(server, defaultWorkspace) {
                     webResearch: params.webResearch,
                     validateIdeas: params.validateIdeas,
                     validationMode: params.validationMode,
-                    resumeFromRunId: params.resumeFromRunId,
                   },
                   workflowCtx,
                 );
@@ -746,7 +748,6 @@ export function registerWorkflowTools(server, defaultWorkspace) {
                     screenshotPaths: [],
                     projectName: "",
                     style: params.clarifications || "",
-                    resumeFromRunId: params.resumeFromRunId,
                   },
                   workflowCtx,
                 );
@@ -791,15 +792,15 @@ export function registerWorkflowTools(server, defaultWorkspace) {
               activeRuns.delete(nextRunId);
               await agentPool.killAll();
             }
-          })();
+          });
 
-          // Store run entry with agentPool so cancel can kill agents
+          // Store run entry with real promise so cancel can await it
           activeRuns.set(nextRunId, {
             cancelToken,
             agentPool,
             workspace: ws,
             promise: runPromise,
-            startedAt: new Date().toISOString(),
+            startedAt: runStartedAt,
           });
 
           return {

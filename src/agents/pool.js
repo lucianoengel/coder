@@ -283,14 +283,11 @@ export class AgentPool {
     // Invalidate repo-scoped agents since cwd changed — kill before removing
     const stale = [];
     for (const [key, agent] of this._agents) {
-      const parts = key.split(":");
-      // cli agents keyed as cli:name:cwd — kill those pointing at a different repo root
-      const agentCwd = parts.slice(2).join(":");
-      if (
-        parts[0] === "cli" &&
-        agentCwd !== repoRoot &&
-        agentCwd !== this.workspaceDir
-      ) {
+      // cli agents keyed as cli:name:cwd — extract cwd safely (may contain colons)
+      if (!key.startsWith("cli:")) continue;
+      // Skip past "cli:" (4 chars) then find the next ":" to split name from cwd
+      const cwd = key.slice(key.indexOf(":", 4) + 1);
+      if (cwd !== repoRoot && cwd !== this.workspaceDir) {
         stale.push({ key, agent });
       }
     }

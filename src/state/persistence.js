@@ -1,4 +1,4 @@
-import fs from "node:fs";
+import { realpathSync } from "node:fs";
 import {
   access,
   appendFile,
@@ -52,30 +52,14 @@ CREATE TABLE IF NOT EXISTS scratchpad_files (
   }
 
   _relPath(absPath) {
-    let resolvedPath;
+    let realBase, realTarget;
     try {
-      resolvedPath = fs.realpathSync(absPath);
+      realBase = realpathSync(this.workspaceDir);
+      realTarget = realpathSync(absPath);
     } catch {
-      // File doesn't exist; resolve nearest existing ancestor to catch symlink dirs.
-      let ancestor = absPath;
-      const parts = [];
-      for (;;) {
-        const parent = path.dirname(ancestor);
-        if (parent === ancestor) {
-          resolvedPath = absPath;
-          break;
-        }
-        parts.unshift(path.basename(ancestor));
-        ancestor = parent;
-        try {
-          resolvedPath = path.join(fs.realpathSync(ancestor), ...parts);
-          break;
-        } catch {
-          /* keep walking up */
-        }
-      }
+      return null;
     }
-    const rel = path.relative(this.workspaceDir, resolvedPath);
+    const rel = path.relative(realBase, realTarget);
     if (!rel || rel.startsWith("..") || path.isAbsolute(rel)) return null;
     return rel;
   }
