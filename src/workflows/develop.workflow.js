@@ -2005,15 +2005,24 @@ export async function resetForNextIssue(
     if (destructiveReset) {
       // Redundant with discardWorktreeChanges + git clean above when hasDirtyFiles,
       // but ensures staged/worktree match HEAD when we skipped discard (no dirty files).
-      const restoreRes = spawnSync(
-        "git",
-        ["restore", "--staged", "--worktree", "."],
-        { cwd: repoRoot, encoding: "utf8" },
-      );
-      if (restoreRes.status !== 0) {
-        throw new Error(
-          `resetForNextIssue: git restore failed: ${(restoreRes.stderr || "").trim().slice(0, 200)}`,
+      // Skip when repo has no tracked files (e.g. empty initial commit) — restore
+      // would fail with "pathspec '.' did not match any file(s) known to git".
+      const lsRes = spawnSync("git", ["ls-files"], {
+        cwd: repoRoot,
+        encoding: "utf8",
+      });
+      const hasTrackedFiles = !!(lsRes.stdout || "").trim();
+      if (hasTrackedFiles) {
+        const restoreRes = spawnSync(
+          "git",
+          ["restore", "--staged", "--worktree", "."],
+          { cwd: repoRoot, encoding: "utf8" },
         );
+        if (restoreRes.status !== 0) {
+          throw new Error(
+            `resetForNextIssue: git restore failed: ${(restoreRes.stderr || "").trim().slice(0, 200)}`,
+          );
+        }
       }
     }
   }

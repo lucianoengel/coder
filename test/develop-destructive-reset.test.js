@@ -87,9 +87,7 @@ function completedRunnerResult(runId = "run-test") {
   };
 }
 
-test("destructiveReset retries failed/skipped issues but preserves completed", {
-  skip: "Fails with step-level resume: C not retried. Upstream passes. Needs investigation.",
-}, async () => {
+test("destructiveReset retries failed/skipped issues but preserves completed", async () => {
   const ws = makeTmpWorkspace();
   const originalRun = WorkflowRunner.prototype.run;
 
